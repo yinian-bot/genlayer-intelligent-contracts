@@ -81,7 +81,10 @@ def _norm_date(value) -> str:
 
 
 def _normalize_result(raw) -> dict:
-    """任意 LLM 输出 -> 严格结构化结果; 异常一律 cannot_confirm."""
+    """统一规范化函数 (normalize_result), 用在三处: 模型原始输出 / validator 收到的 leader 结果 / 写入存储前.
+    任意 LLM 输出或 leader 结果 -> 严格结构化结果; 异常一律 cannot_confirm.
+    有倾向结论 (happened / did_not_happen) 但 confidence < MIN_CONFIDENCE 或 agreement < MIN_AGREEMENT
+    -> 降级为 cannot_confirm."""
     try:
         data = json.loads(raw) if isinstance(raw, str) else raw
     except (ValueError, TypeError):
@@ -125,6 +128,13 @@ def _normalize_result(raw) -> dict:
         "confidence": confidence,
         "rationale": rationale,
     }
+
+
+def _respects_downgrade_rule(r: dict) -> bool:
+    """不变量: 有倾向结论必须同时满足 confidence >= MIN_CONFIDENCE 且 agreement >= MIN_AGREEMENT."""
+    return r["conclusion"] == "cannot_confirm" or (
+        r["confidence"] >= MIN_CONFIDENCE and r["agreement"] >= MIN_AGREEMENT
+    )
 
 
 def _valid_result(r) -> bool:
@@ -240,11 +250,18 @@ class EventConfirm(gl.Contract):
         def validator_fn(leaders_res: gl.vm.Result) -> bool:
             if not isinstance(leaders_res, gl.vm.Return) or not _valid_result(leaders_res.calldata):
                 return False
-            return _results_agree(leaders_res.calldata, leader_fn())
+            leader = leaders_res.calldata
+            # 恶意/异常 leader 可能给出 "低置信度/低一致度 + 有倾向结论": 直接拒绝
+            if not _respects_downgrade_rule(leader):
+                return False
+            # 规范化后再比较 (leader 与本节点各自的结果都经过同一规范化函数)
+            return _results_agree(_normalize_result(leader), _normalize_result(leader_fn()))
 
         result = gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
         if not _valid_result(result):
             raise gl.vm.UserError("[LLM_ERROR] invalid consensus result")
+        # 写入存储前再强制一次降级不变量
+        result = _normalize_result(result)
 
         query.conclusion = result["conclusion"]
         query.window_start = result["window_start"]
