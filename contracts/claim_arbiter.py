@@ -69,7 +69,9 @@ def _clean(text: str, limit: int) -> str:
 
 
 def _normalize_judgment(raw) -> dict:
-    """把 LLM 的任意输出压缩成严格的 {verdict, confidence, reasoning}. 异常一律视为 undetermined."""
+    """统一规范化函数 (normalize_result), 用在三处: 模型原始输出 / validator 收到的 leader 结果 / 写入存储前.
+    把 LLM 的任意输出或 leader 判决压缩成严格的 {verdict, confidence, reasoning}. 异常一律视为 undetermined.
+    有倾向判决 (claimant / respondent) 但 confidence < MIN_CONFIDENCE -> 降级为 undetermined."""
     try:
         data = json.loads(raw) if isinstance(raw, str) else raw
     except (ValueError, TypeError):
@@ -89,6 +91,11 @@ def _normalize_judgment(raw) -> dict:
     if verdict != "undetermined" and confidence < MIN_CONFIDENCE:
         verdict = "undetermined"
     return {"verdict": verdict, "confidence": confidence, "reasoning": reasoning}
+
+
+def _respects_min_confidence(j: dict) -> bool:
+    """不变量: 有倾向判决必须满足 confidence >= MIN_CONFIDENCE."""
+    return j["verdict"] == "undetermined" or j["confidence"] >= MIN_CONFIDENCE
 
 
 def _valid_judgment(j) -> bool:
@@ -189,11 +196,18 @@ class ClaimArbiter(gl.Contract):
         def validator_fn(leaders_res: gl.vm.Result) -> bool:
             if not isinstance(leaders_res, gl.vm.Return) or not _valid_judgment(leaders_res.calldata):
                 return False
-            return _judgments_agree(leaders_res.calldata, leader_fn())
+            leader = leaders_res.calldata
+            # 恶意/异常 leader 可能给出 "低置信度 + 有倾向判决": 直接拒绝
+            if not _respects_min_confidence(leader):
+                return False
+            # 规范化后再比较 (leader 与本节点各自的判决都经过同一规范化函数)
+            return _judgments_agree(_normalize_judgment(leader), _normalize_judgment(leader_fn()))
 
         result = gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
         if not _valid_judgment(result):
             raise gl.vm.UserError("[LLM_ERROR] invalid consensus judgment")
+        # 写入存储前再强制一次最低置信度规则
+        result = _normalize_judgment(result)
 
         case.verdict = result["verdict"]
         case.confidence = u32(result["confidence"])
