@@ -9,6 +9,12 @@ BandedPriceFeed - 多数据源 + 容差共识 + 跳变二次确认 的价格喂�
     才通过共识, 这样网页数据的小幅波动不会让共识失败, 但被篡改的数据源会被拒绝
   * 防抖: 新价格相对上次价格跳变超过 max_jump_bps 时, 不立刻生效, 先存为 pending;
     必须再来一次独立共识且仍落在 tolerance 内才确认 (防止单次异常数据/攻击)
+  * 决定绑定: leader 的结果里带上 "decision" (publish / pending / confirm / reject), 由价格和当前链上状态
+    (上次价格、是否有 pending、pending 价格、max_jump_bps、tolerance_bps) 确定性算出;
+    validator 用同一份当前状态独立算出自己的中位数和自己的决定, 并且用 leader 的价格重算决定,
+    只有 "价格在容差内 + leader 声称的决定 == 由 leader 价格重算的决定 == validator 自己的决定" 才通过。
+    这样容差内但落在跳变阈值两侧的两个价格 (例如上次 100、阈值 10%、validator 110 时的 109.9 与 110.1)
+    不会被当成一致。写入存储时的决定同样由已达成共识的 leader 价格重算, 不信任 leader 给的字段
   * 保留最近 24 轮历史; 价格单位 1e-6 (price_e6)
 注意: 数据源 API 可能有限流/地区限制, 部署前先在 Studio 里手动 update() 验证 source 可用.
 """
@@ -73,11 +79,26 @@ def _bps_diff(a: int, b: int) -> int:
     return (abs(a - b) * 10_000 + a - 1) // a
 
 
+DECISIONS = ("publish", "pending", "confirm", "reject")
+
+
+def _decide(price: int, prev: int, max_jump_bps: int, has_pending: bool, pending: int, tolerance_bps: int) -> str:
+    """由价格 + 当前状态确定性地算出本轮决定 (纯函数, leader / validator / 写入存储共用):
+    publish = 直接发布; pending = 跳变过大, 存为待确认; confirm = 跳变被上一轮 pending 确认后发布."""
+    if prev > 0 and _bps_diff(prev, price) > max_jump_bps:
+        if has_pending and _bps_diff(pending, price) <= tolerance_bps * 2:
+            return "confirm"
+        return "pending"
+    return "publish"
+
+
 def _valid_round(r) -> bool:
     return (
         isinstance(r, dict)
-        and set(r) == {"ok", "price_e6", "n", "spread_bps"}
+        and set(r) == {"ok", "price_e6", "n", "spread_bps", "decision"}
         and isinstance(r["ok"], bool)
+        and isinstance(r["decision"], str)
+        and r["decision"] in DECISIONS
         and isinstance(r["price_e6"], int)
         and isinstance(r["n"], int)
         and isinstance(r["spread_bps"], int)
@@ -158,6 +179,16 @@ class BandedPriceFeed(gl.Contract):
         min_sources = int(self.min_sources)
         max_spread = int(self.max_spread_bps)
         tolerance = int(self.tolerance_bps)
+        # 共识开始前的状态快照: leader、validator、写入存储都用同一份, 决定只由它和价格决定
+        prev_price = int(self.price_e6)
+        max_jump = int(self.max_jump_bps)
+        had_pending = bool(self.has_pending)
+        prev_pending = int(self.pending_e6)
+
+        def decide(price: int, ok: bool) -> str:
+            if not ok:
+                return "reject"
+            return _decide(price, prev_price, max_jump, had_pending, prev_pending, tolerance)
 
         def leader_fn() -> dict:
             prices = []
@@ -174,10 +205,11 @@ class BandedPriceFeed(gl.Contract):
                 if p is not None:
                     prices.append(p)
             if len(prices) < min_sources:
-                return {"ok": False, "price_e6": 0, "n": len(prices), "spread_bps": 0}
+                return {"ok": False, "price_e6": 0, "n": len(prices), "spread_bps": 0, "decision": "reject"}
             med = _median(prices)
             spread = max(_bps_diff(med, max(prices)), _bps_diff(med, min(prices)))
-            return {"ok": spread <= max_spread, "price_e6": med, "n": len(prices), "spread_bps": spread}
+            ok = spread <= max_spread
+            return {"ok": ok, "price_e6": med, "n": len(prices), "spread_bps": spread, "decision": decide(med, ok)}
 
         def validator_fn(leaders_res: gl.vm.Result) -> bool:
             if not isinstance(leaders_res, gl.vm.Return) or not _valid_round(leaders_res.calldata):
@@ -186,10 +218,17 @@ class BandedPriceFeed(gl.Contract):
             mine = leader_fn()
             if lead["ok"] != mine["ok"]:
                 return False
+            # 1) leader 声称的决定必须等于用 leader 价格 + 当前状态重算出来的决定 (不能乱报)
+            if lead["decision"] != decide(int(lead["price_e6"]), bool(lead["ok"])):
+                return False
+            # 2) validator 用自己的中位数 + 同一份当前状态独立算出的决定, 必须和 leader 的决定完全相同
+            if mine["decision"] != lead["decision"]:
+                return False
             if not lead["ok"]:
                 return True  # 双方都认为数据不可用/离散度过大, 一致拒绝
             if lead["n"] < min_sources:
                 return False
+            # 3) 价格仍须在容差内
             return _bps_diff(lead["price_e6"], mine["price_e6"]) <= tolerance
 
         result = gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
@@ -200,13 +239,16 @@ class BandedPriceFeed(gl.Contract):
 
         new_price = int(result["price_e6"])
         status = "accepted"
-        old = int(self.price_e6)
-        if old > 0 and _bps_diff(old, new_price) > int(self.max_jump_bps):
-            confirmed = self.has_pending and _bps_diff(int(self.pending_e6), new_price) <= int(self.tolerance_bps) * 2
-            if not confirmed:
-                self.has_pending = True
-                self.pending_e6 = u256(new_price)
-                return {"status": "pending_confirmation", "price_e6": old, "candidate_e6": new_price}
+        old = prev_price
+        # 写入存储的决定由已达成共识的 leader 价格 + 状态快照重算, 不直接采用 result["decision"]
+        decision = decide(new_price, True)
+        if decision != result["decision"]:
+            raise gl.vm.UserError("[EXPECTED] leader decision does not match the agreed price; nothing stored")
+        if decision == "pending":
+            self.has_pending = True
+            self.pending_e6 = u256(new_price)
+            return {"status": "pending_confirmation", "price_e6": old, "candidate_e6": new_price}
+        if decision == "confirm":
             status = "confirmed_jump"
         self.has_pending = False
         self.pending_e6 = u256(0)
